@@ -1,0 +1,8 @@
+.env
+.env.*
+/dashboard
+/data/
+/snapshot/
+/dist/
+*.test
+.DS_Store

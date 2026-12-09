@@ -1,0 +1,39 @@
+services:
+  dashboard:
+    image: "${DASHBOARD_IMAGE:-xsukax-docker-dashboard:local}"
+    build: .
+    restart: unless-stopped
+    ports:
+      - "${DASHBOARD_BIND:-0.0.0.0}:${DASHBOARD_PORT:-8787}:8787"
+    environment:
+      SECURE_COOKIES: "${SECURE_COOKIES:-false}"
+    volumes:
+      - preferences:/data
+      - discovery:/snapshot:ro
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    depends_on: [collector]
+  collector:
+    image: "${DASHBOARD_IMAGE:-xsukax-docker-dashboard:local}"
+    build: .
+    command: [collect]
+    user: "0:0"
+    network_mode: host
+    restart: unless-stopped
+    environment:
+      DISCOVERY_SECONDS: "${DISCOVERY_SECONDS:-10}"
+    volumes:
+      - type: bind
+        source: "${DOCKER_SOCKET:-/var/run/docker.sock}"
+        target: /var/run/docker.sock
+        read_only: true
+        bind:
+          create_host_path: false
+      - discovery:/snapshot
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+volumes:
+  preferences:
+  discovery:
