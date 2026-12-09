@@ -40,8 +40,8 @@ async function saveSettings() {
     updateSaveButton();
   }
 }
-function address(e){return (e.ip.includes(':')?'['+e.ip+']':e.ip)+':'+e.port}
-function endpointLink(e,paths={}){const label=address(e);if(!['http','https'].includes(e.scheme)||e.protocol!=='tcp'||e.ip.includes('%'))return el('code',{},label+'/'+e.protocol);return el('a',{href:e.scheme+'://'+label+(paths[e.key]||''),target:'_blank',rel:'noopener noreferrer'},e.scheme+'://'+label+(paths[e.key]||''))}
+function address(e){return e.ip+':'+e.port}
+function endpointLink(e,paths={}){const label=address(e);if(!['http','https'].includes(e.scheme)||e.protocol!=='tcp')return el('code',{},label+'/'+e.protocol);return el('a',{href:e.scheme+'://'+label+(paths[e.key]||''),target:'_blank',rel:'noopener noreferrer'},e.scheme+'://'+label+(paths[e.key]||''))}
 function endpointRow(e,paths){return el('div',{class:'endpoint'},endpointLink(e,paths),el('span',{class:'tag'},e.kind),e.target!==e.port?el('small',{},'→ '+e.target+'/'+e.protocol):null)}
 function theme(t){document.documentElement.dataset.theme=t||'auto'}
 function setNav(){nav.replaceChildren(button('Dashboard',()=>go('dashboard')));if(status.authenticated)nav.append(button('Administration',()=>go('admin')),button('Sign out',async()=>{if(dirty&&!confirm('Discard unsaved changes?'))return;try{await api('logout','POST',{});dirty=false;model=null;await boot()}catch(e){alert(e.message)}}));else if(status.configured&&status.public)nav.append(button('Admin sign in',()=>go('login')))}
@@ -104,14 +104,10 @@ function visibilityActions(name, rules, keys) {
   return el('div', {class:'row visibility-actions'}, action(true), action(false));
 }
 function parseCustomAddress(value) {
-  let input = value.trim();
-  if (!input || /[\s/\\@?#%]/.test(input)) return '';
-  if (input.includes(':') && !input.startsWith('[')) input = '[' + input + ']';
-  if (input.startsWith('[') && !input.endsWith(']')) return '';
+  const input = value.trim();
+  if (!input || /[\s/:\\@?#%]/.test(input)) return '';
   try {
-    const host = new URL('http://' + input).hostname;
-    if (host.startsWith('[')) return host === '[::]' ? '' : host.slice(1, -1);
-    const name = host.replace(/\.$/, '');
+    const name = new URL('http://' + input).hostname.replace(/\.$/, '');
     const label = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;
     return name !== '0.0.0.0' && name.length <= 253 && name.split('.').every(part => label.test(part)) ? name : '';
   } catch {
@@ -119,22 +115,31 @@ function parseCustomAddress(value) {
   }
 }
 function customAddressForm(ips, add) {
-  const input = el('input', {required:'', maxlength:'255', oninput:() => input.setCustomValidity('')});
-  return el('form', {class:'row', onsubmit:event => {
+  const error = el('p', {id:'custom-address-error', class:'warn custom-address-error', role:'alert'});
+  const input = el('input', {id:'custom-address', required:'', maxlength:'255', autocomplete:'off',
+    'aria-describedby':error.id, oninput:() => {
+      input.removeAttribute('aria-invalid');
+      error.textContent = '';
+    }});
+  return el('form', {class:'custom-address-form', onsubmit:event => {
     event.preventDefault();
     const address = parseCustomAddress(input.value);
     if (!address || ips.some(ip => ip.toLowerCase() === address)) {
-      input.setCustomValidity(address ? 'This address is already listed.' : 'Enter an IP address or domain.');
-      input.reportValidity();
+      error.textContent = address ? 'This address is already listed.' : 'Enter an IPv4 address or domain.';
+      input.setAttribute('aria-invalid', 'true');
+      input.focus();
       return;
     }
     add(address);
-  }}, el('label', {class:'field'}, el('span', {}, 'Custom IP address or domain'), input),
-  el('button', {type:'submit'}, 'Add address'));
+  }}, el('label', {for:input.id}, 'Custom IPv4 address or domain'),
+  el('div', {class:'custom-address-entry'}, input, el('button', {type:'submit'}, 'Add address')), error);
 }
 function removeCustomAddress(p, ip, discoveredIPs) {
   p.customAddresses = p.customAddresses.filter(address => address !== ip);
-  if (!discoveredIPs.includes(ip)) delete p.ips[ip];
+  if (!discoveredIPs.includes(ip)) {
+    delete p.ips[ip];
+    if (p.defaultAddress === ip) delete p.defaultAddress;
+  }
   const prefix = 'custom|' + ip + '|';
   for (const rules of [p.endpoints, p.schemes, p.paths]) {
     for (const key of Object.keys(rules)) {
@@ -145,10 +150,79 @@ function removeCustomAddress(p, ip, discoveredIPs) {
   change();
   adminUI();
 }
+function saveServiceOrder(containers, settings) {
+  const ids = [...new Set(containers.map(c => c.identity))];
+  const active = new Set(ids);
+  let next = 0;
+  settings.serviceOrder = (settings.serviceOrder || []).map(id => active.has(id) ? ids[next++] : id)
+    .concat(ids.slice(next));
+  change();
+  adminUI();
+}
+function containerPanel(containers, settings) {
+  let dragged;
+  const selectedIndex = containers.findIndex(c => c.identity === selected);
+  const name = c => settings.containers[c.identity]?.name?.trim() || c.name;
+  const move = (from, to, focus) => {
+    if (from < 0 || to < 0 || to >= containers.length || from === to) return;
+    const [service] = containers.splice(from, 1);
+    containers.splice(to, 0, service);
+    selected = service.identity;
+    saveServiceOrder(containers, settings);
+    const activeRow = $('.container-list .selected');
+    activeRow?.scrollIntoView({block:'nearest'});
+    if (focus) {
+      const control = $(focus);
+      (control.disabled ? activeRow : control)?.focus();
+    }
+  };
+  const list = el('div', {class:'container-list'}, containers.map((item, index) => el('button', {
+    type:'button', class:item.identity === selected ? 'selected' : '',
+    'aria-pressed':item.identity === selected, draggable:'true',
+    onclick:() => { selected = item.identity; adminUI(); },
+    ondragstart:event => {
+      dragged = item;
+      event.dataTransfer.setData('text/plain', name(item));
+      event.dataTransfer.effectAllowed = 'move';
+    },
+    ondragover:event => {
+      if (!dragged || dragged === item) return;
+      event.preventDefault();
+      event.dataTransfer.dropEffect = 'move';
+      event.currentTarget.classList.add('drag-over');
+    },
+    ondragleave:event => event.currentTarget.classList.remove('drag-over'),
+    ondragend:() => {
+      dragged = undefined;
+      list.querySelector('.drag-over')?.classList.remove('drag-over');
+    },
+    ondrop:event => {
+      if (!dragged) return;
+      event.preventDefault();
+      event.currentTarget.classList.remove('drag-over');
+      move(containers.indexOf(dragged), index);
+    }
+  }, (settings.containers[item.identity]?.hidden ? '◌ ' : '● ') + name(item) + ' · ' + item.state)));
+  return el('aside', {class:'panel'}, el('h2', {}, 'Containers (' + containers.length + ')'),
+    el('p', {class:'muted'}, 'Drag services or use the move buttons to change their dashboard order.'),
+    el('div', {class:'row service-order-actions'},
+      el('button', {id:'move-service-up', type:'button', disabled:selectedIndex <= 0,
+        onclick:() => move(selectedIndex, selectedIndex - 1, '#move-service-up')}, 'Move up'),
+      el('button', {id:'move-service-down', type:'button', disabled:selectedIndex < 0 || selectedIndex === containers.length - 1,
+        onclick:() => move(selectedIndex, selectedIndex + 1, '#move-service-down')}, 'Move down'),
+      el('button', {type:'button', disabled:containers.length < 2, onclick:() => {
+        containers.sort((a, b) => name(a).localeCompare(name(b), undefined, {numeric:true, sensitivity:'base'}));
+        saveServiceOrder(containers, settings);
+      }}, 'Sort A–Z')),
+    list);
+}
 function adminUI(){const {settings,snapshot}=model;settings.globalIps??={};settings.containers??={};const containers=snapshot.containers||[];if(!containers.some(c=>c.identity===selected))selected=containers[0]?.identity||'';const c=containers.find(c=>c.identity===selected);const save=el('button',{id:'save',class:'primary',disabled:!dirty||Boolean(saveRequest),onclick:saveSettings},'Save changes');const global=new Map();for(const a of snapshot.hosts||[])global.set(a.ip,(global.get(a.ip)||[]).concat('host: '+a.interface));for(const item of containers){for(const a of item.addresses||[])global.set(a.ip,(global.get(a.ip)||[]).concat(item.name+': '+a.interface));for (const address of settings.containers[item.identity]?.customAddresses || []) {
   global.set(address, (global.get(address) || []).concat(item.name + ': custom'));
 }
-for(const e of item.endpoints||[])if(e.kind!=='custom'&&!global.has(e.ip))global.set(e.ip,['published binding'])}for(const ip of Object.keys(settings.globalIps))if(!global.has(ip))global.set(ip,['not currently discovered']);const globalPanel=el('section',{class:'panel'},el('h2',{},'Global network visibility'),el('p',{class:'muted'},'Uncheck an address to hide it from every service.'),[...global].sort(([a],[b])=>a.localeCompare(b)).map(([ip,labels])=>check(ip+' · '+[...new Set(labels)].join(', '),!settings.globalIps[ip],v=>{setVisibility(settings.globalIps,[ip],v);adminUI()})));const general=el('section',{class:'panel'},el('h2',{},'Dashboard settings'),field('Dashboard title',settings.title,v=>{settings.title=v;change()},{maxlength:'100'}),select('Theme',settings.theme,[['auto','System'],['light','Light'],['dark','Dark']],v=>{settings.theme=v;theme(v);change()}),check('Allow unauthenticated read-only dashboard access',!!settings.public,v=>{settings.public=v;change()}),el('small',{},'Public mode reveals all visible service endpoints to anyone able to reach this application.'));const list=el('div',{class:'container-list'},containers.map(item=>el('button',{class:item.identity===selected?'selected':'',onclick:()=>{selected=item.identity;adminUI()}},(settings.containers[item.identity]?.hidden?'◌ ':'● ')+(settings.containers[item.identity]?.name||item.name)+' · '+item.state)));const left=el('aside',{class:'panel'},el('h2',{},'Containers ('+containers.length+')'),list);let right=el('section',{class:'panel'},'No containers discovered yet.');if(c){const p=pref(c);
+for(const e of item.endpoints||[])if(e.kind!=='custom'&&!global.has(e.ip))global.set(e.ip,['published binding'])}for(const ip of Object.keys(settings.globalIps))if(!global.has(ip))global.set(ip,['not currently discovered']);const globalEntries = [...global].sort(([a], [b]) => a.localeCompare(b));
+const globalPanel=el('section',{class:'panel'},el('h2',{},'Global network visibility'),el('p',{class:'muted'},'Uncheck an address to hide it from every service.'),
+  visibilityActions('global addresses', settings.globalIps, globalEntries.map(([address]) => address)),
+  globalEntries.map(([ip,labels])=>check(ip+' · '+[...new Set(labels)].join(', '),!settings.globalIps[ip],v=>{setVisibility(settings.globalIps,[ip],v);adminUI()})));const general=el('section',{class:'panel'},el('h2',{},'Dashboard settings'),field('Dashboard title',settings.title,v=>{settings.title=v;change()},{maxlength:'100'}),select('Theme',settings.theme,[['auto','System'],['light','Light'],['dark','Dark']],v=>{settings.theme=v;theme(v);change()}),check('Allow unauthenticated read-only dashboard access',!!settings.public,v=>{settings.public=v;change()}),el('small',{},'Public mode reveals all visible service endpoints to anyone able to reach this application.'));const left=containerPanel(containers,settings);let right=el('section',{class:'panel'},'No containers discovered yet.');if(c){const p=pref(c);
     const customAddresses = p.customAddresses || [];
     const endpoints = c.endpoints || [];
     const es = endpoints.filter(e => e.kind !== 'custom' || customAddresses.includes(e.ip));
@@ -159,16 +233,31 @@ for(const e of item.endpoints||[])if(e.kind!=='custom'&&!global.has(e.ip))global
     const ips = [...new Set([...discoveredIPs, ...customAddresses, ...Object.keys(p.ips)])].sort();
     const ports=[...new Set([...(c.ports||[]),...es.map(e=>e.port+'/'+e.protocol),...Object.keys(p.ports)])].sort((a,b)=>parseInt(a)-parseInt(b)||a.localeCompare(b));
     const editableIPs = ips.filter(ip => !settings.globalIps[ip]);
+    const visibleIPs = editableIPs.filter(ip => !p.ips[ip]);
+    const addressOptions = [['', 'Automatic'], ...visibleIPs.map(ip => [ip, ip])];
+    if (p.defaultAddress && !visibleIPs.includes(p.defaultAddress)) {
+      addressOptions.push([p.defaultAddress, p.defaultAddress + ' (hidden or unavailable)']);
+    }
     const ipVisibility = el('div', {class:'section'},
       el('h3', {}, 'IP visibility'),
       visibilityActions('addresses', p.ips, editableIPs),
+      select('Default address', p.defaultAddress || '', addressOptions, address => {
+        if (address) {
+          p.defaultAddress = address;
+          if (p.default && p.default.split('|')[1] !== address) delete p.default;
+        } else {
+          delete p.defaultAddress;
+        }
+        change();
+        adminUI();
+      }),
       ips.map(ip => {
         const globallyHidden = Boolean(settings.globalIps[ip]);
         const custom = customAddresses.includes(ip);
         const label = ip + (custom ? ' (custom)' : '') + (globallyHidden ? ' (globally hidden)' : '');
         const toggle = check(label, !globallyHidden && !p.ips[ip],
           show => { setVisibility(p.ips, [ip], show); adminUI(); }, globallyHidden);
-        return custom ? el('div', {class:'row'}, toggle, el('button', {
+        return custom ? el('div', {class:'custom-address-row'}, toggle, el('button', {
           type:'button', 'aria-label':'Remove ' + ip,
           onclick:() => removeCustomAddress(p, ip, discoveredIPs)
         }, 'Remove')) : toggle;
@@ -186,7 +275,14 @@ for(const e of item.endpoints||[])if(e.kind!=='custom'&&!global.has(e.ip))global
         setVisibility(p.ports, [port], show);
         adminUI();
       })));
-    const candidate=es.filter(e=>!hidden(e,p));const options=[['','Automatic (prefer a visible web endpoint)'],...candidate.map(e=>[e.key,address(e)+'/'+e.protocol+' · '+e.kind])];if(p.default&&!candidate.some(e=>e.key===p.default))options.push([p.default,'Preferred endpoint currently hidden or unavailable']);right=el('section',{class:'panel'},el('h2',{},c.name),el('p',{class:'muted'},c.image+' · '+c.state+' · '+c.mode),c.warning?el('p',{class:'warn'},c.warning):null,check('Show container on dashboard',!p.hidden,v=>{p.hidden=!v;change();adminUI()}),field('Display name (empty uses Docker name)',p.name,v=>{p.name=v;change()},{maxlength:'160'}),field('Category',p.category,v=>{p.category=v;change()},{maxlength:'100'}),field('Icon (emoji or short text)',p.icon,v=>{p.icon=v;change()},{maxlength:'16'}),ipVisibility,portVisibility,el('div',{class:'section'},el('h3',{},'Default endpoint'),select('Preferred endpoint',p.default||'',options,v=>{p.default=v;change()})),el('div',{class:'section'},el('h3',{},'Individual endpoints'),el('small',{},'HTTP/HTTPS defaults are guesses. Set non-web endpoints to address only.'),es.map(e=>{const blocked=!!(settings.globalIps[e.ip]||p.ips[e.ip]||p.ports[e.port+'/'+e.protocol]||p.ports[e.target+'/'+e.protocol]);return el('div',{class:'ep-settings'},check(address(e)+'/'+e.protocol+' · '+e.kind+(e.target!==e.port?' → '+e.target:'')+(blocked?' (filtered above)':''),!blocked&&!p.endpoints[e.key],v=>{setVisibility(p.endpoints,[e.key],v);adminUI()},blocked),e.protocol==='tcp'&&!e.ip.includes('%')?el('div',{class:'row'},select('Link protocol',p.schemes[e.key]||'',[['','Auto ('+e.scheme+')'],['http','HTTP'],['https','HTTPS'],['none','Address only']],v=>{if(v)p.schemes[e.key]=v;else delete p.schemes[e.key];change()}),field('URL path',p.paths[e.key],v=>{if(v)p.paths[e.key]=v;else delete p.paths[e.key];change()},{placeholder:'/',maxlength:'1024'})):null)})));}app.replaceChildren(el('div',{class:'row sticky'},el('h1',{},'Administration'),el('div',{class:'spacer'}),button('Refresh discovery',async()=>{if(dirty&&!confirm('Discard unsaved changes and reload?'))return;dirty=false;model=null;await route()}),save),el('div',{id:'notice',class:'notice'},dirty?'Unsaved changes':''),...(snapshot.warnings||[]).map(w=>el('p',{class:'warn'},w)),el('div',{class:'split'},left,right),globalPanel,general);theme(settings.theme)}
+    const candidate=es.filter(e=>!hidden(e,p));const options=[['','Automatic (prefer a visible web endpoint)'],...candidate.map(e=>[e.key,address(e)+'/'+e.protocol+' · '+e.kind])];if(p.default&&!candidate.some(e=>e.key===p.default))options.push([p.default,'Preferred endpoint currently hidden or unavailable']);const preferredEndpoint = select('Preferred endpoint', p.default || '', options, key => {
+      const endpoint = candidate.find(e => e.key === key);
+      if (p.defaultAddress && endpoint && endpoint.ip !== p.defaultAddress) delete p.defaultAddress;
+      p.default = key;
+      change();
+      adminUI();
+    });
+    right=el('section',{class:'panel'},el('h2',{},c.name),el('p',{class:'muted'},c.image+' · '+c.state+' · '+c.mode),c.warning?el('p',{class:'warn'},c.warning):null,check('Show container on dashboard',!p.hidden,v=>{p.hidden=!v;change();adminUI()}),field('Display name (empty uses Docker name)',p.name,v=>{p.name=v;change()},{maxlength:'160'}),field('Category',p.category,v=>{p.category=v;change()},{maxlength:'100'}),field('Icon (emoji or short text)',p.icon,v=>{p.icon=v;change()},{maxlength:'16'}),ipVisibility,portVisibility,el('div',{class:'section'},el('h3',{},'Default endpoint'),preferredEndpoint),el('div',{class:'section'},el('h3',{},'Individual endpoints'),el('small',{},'HTTP/HTTPS defaults are guesses. Set non-web endpoints to address only.'),es.map(e=>{const blocked=!!(settings.globalIps[e.ip]||p.ips[e.ip]||p.ports[e.port+'/'+e.protocol]||p.ports[e.target+'/'+e.protocol]);return el('div',{class:'ep-settings'},check(address(e)+'/'+e.protocol+' · '+e.kind+(e.target!==e.port?' → '+e.target:'')+(blocked?' (filtered above)':''),!blocked&&!p.endpoints[e.key],v=>{setVisibility(p.endpoints,[e.key],v);adminUI()},blocked),e.protocol==='tcp'?el('div',{class:'row'},select('Link protocol',p.schemes[e.key]||'',[['','Auto ('+e.scheme+')'],['http','HTTP'],['https','HTTPS'],['none','Address only']],v=>{if(v)p.schemes[e.key]=v;else delete p.schemes[e.key];change()}),field('URL path',p.paths[e.key],v=>{if(v)p.paths[e.key]=v;else delete p.paths[e.key];change()},{placeholder:'/',maxlength:'1024'})):null)})));}app.replaceChildren(el('div',{class:'row sticky'},el('h1',{},'Administration'),el('div',{class:'spacer'}),button('Refresh discovery',async()=>{if(dirty&&!confirm('Discard unsaved changes and reload?'))return;dirty=false;model=null;await route()}),save),el('div',{id:'notice',class:'notice'},dirty?'Unsaved changes':''),...(snapshot.warnings||[]).map(w=>el('p',{class:'warn'},w)),el('div',{class:'split'},left,right),globalPanel,general);theme(settings.theme)}
 async function route() {
   const epoch = ++viewEpoch;
   setNav();

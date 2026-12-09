@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -16,7 +17,7 @@ import (
 func fixture(t *testing.T) Container {
 	t.Helper()
 	var x inspect
-	data := `{"Id":"abc","Name":"/demo","Config":{"Image":"test","Labels":{"com.docker.compose.project":"stack","com.docker.compose.service":"app","com.docker.compose.container-number":"1"},"ExposedPorts":{"80/tcp":{},"53/udp":{},"9999/tcp":{}}},"State":{"Status":"running"},"HostConfig":{"NetworkMode":"bridge"},"NetworkSettings":{"Ports":{"80/tcp":[{"HostIp":"0.0.0.0","HostPort":"8080"},{"HostIp":"::","HostPort":"8080"}],"53/udp":[{"HostIp":"127.0.0.1","HostPort":"5353"}],"9999/tcp":null},"Networks":{"bridge":{"IPAddress":"172.17.0.2","GlobalIPv6Address":"fd00::2"}}}}`
+	data := `{"Id":"abc","Name":"/demo","Config":{"Image":"test","Labels":{"com.docker.compose.project":"stack","com.docker.compose.service":"app","com.docker.compose.container-number":"1"},"ExposedPorts":{"80/tcp":{},"53/udp":{},"9999/tcp":{}}},"State":{"Status":"running"},"HostConfig":{"NetworkMode":"bridge"},"NetworkSettings":{"Ports":{"80/tcp":[{"HostIp":"0.0.0.0","HostPort":"8080"},{"HostIp":"::","HostPort":"8081"},{"HostIp":"2001:db8::1","HostPort":"8082"}],"53/udp":[{"HostIp":"127.0.0.1","HostPort":"5353"}],"9999/tcp":null},"Networks":{"bridge":{"IPAddress":"172.17.0.2","GlobalIPv6Address":"fd00::2"}}}}`
 	if e := json.Unmarshal([]byte(data), &x); e != nil {
 		t.Fatal(e)
 	}
@@ -24,10 +25,13 @@ func fixture(t *testing.T) Container {
 }
 func TestDiscovery(t *testing.T) {
 	c := fixture(t)
-	if len(c.Endpoints) != 11 {
-		t.Fatalf("expected 11 endpoints, got %d: %+v", len(c.Endpoints), c.Endpoints)
+	if len(c.Endpoints) != 7 || len(c.Addresses) != 1 {
+		t.Fatalf("expected one address and seven endpoints, got %d: %+v", len(c.Endpoints), c.Endpoints)
 	}
 	for _, e := range c.Endpoints {
+		if !validIPv4(e.IP) || e.Port == "8081" || e.Port == "8082" {
+			t.Fatalf("an IPv6 address or binding was discovered: %+v", e)
+		}
 		if e.Port == "5353" && (e.IP != "127.0.0.1" || e.Scheme != "none") {
 			t.Fatal(e)
 		}
@@ -52,9 +56,6 @@ func TestFiltering(t *testing.T) {
 			p.Default = e.Key
 			p.Schemes[e.Key] = "https"
 			p.Paths[e.Key] = "/app"
-		}
-		if e.IP == "fd00::1" {
-			p.Endpoints[e.Key] = true
 		}
 	}
 	s.Containers[c.Identity] = p
@@ -109,10 +110,13 @@ func TestPublishedWebEndpoint(t *testing.T) {
 	if got := dashboard(snapshot, settings, host)[0].Default; got != bridge.Key {
 		t.Fatalf("default = %q, want configured endpoint %q", got, bridge.Key)
 	}
+	settings.Containers[container.Identity] = Pref{Default: bridge.Key, DefaultAddress: lan.IP}
+	if got := dashboard(snapshot, settings, host)[0].Default; got != lan.Key {
+		t.Fatalf("default = %q, want an endpoint on the saved address %q", got, lan.Key)
+	}
 	settings.GlobalIPs[lan.IP] = true
-	delete(settings.Containers, container.Identity)
 	if got := dashboard(snapshot, settings, host)[0].Default; got != bridge.Key {
-		t.Fatalf("default = %q, want only visible endpoint %q", got, bridge.Key)
+		t.Fatalf("default = %q, want the visible fallback %q", got, bridge.Key)
 	}
 }
 
@@ -125,7 +129,7 @@ func TestCustomEndpoints(t *testing.T) {
 			{IP: "192.0.2.10", Port: "5353", Target: "53", Protocol: "udp", Kind: "published"},
 		},
 	}
-	addresses := []string{"app.example.com", "2001:db8::10", "192.0.2.10"}
+	addresses := []string{"app.example.com", "198.51.100.20", "192.0.2.10"}
 	endpoints := serviceEndpoints(container, addresses)
 	if len(endpoints) != 7 {
 		t.Fatalf("expected four custom endpoints in addition to the three published endpoints, got %+v", endpoints)
@@ -149,11 +153,75 @@ func TestCustomEndpoints(t *testing.T) {
 
 func TestInvalidCustomAddresses(t *testing.T) {
 	settings := emptySettings()
-	for _, address := range []string{"", "https://app.example.com", "app.example.com:443", "app.example.com/path", "admin@app.example.com", "fe80::1%eth0", "0.0.0.0"} {
+	for _, address := range []string{"", "https://app.example.com", "app.example.com:443", "app.example.com/path", "admin@app.example.com", "2001:db8::10", "::ffff:192.0.2.10", "fe80::1%eth0", "0.0.0.0"} {
 		settings.Containers["app"] = Pref{CustomAddresses: []string{address}}
 		if validate(settings) {
 			t.Errorf("accepted invalid custom address %q", address)
 		}
+	}
+}
+
+func TestLegacyIPv6SnapshotAndSettings(t *testing.T) {
+	const v4 = "192.0.2.10"
+	const v6 = "2001:db8::10"
+	const v4Key = "published|192.0.2.10|80|80|tcp|eth0"
+	const v6Key = "published|2001:db8::10|80|80|tcp|eth0"
+	dir := t.TempDir()
+	snapshotPath := filepath.Join(dir, "snapshot.json")
+	t.Setenv("SNAPSHOT_PATH", snapshotPath)
+	addresses := []Address{{IP: v4}, {IP: v6}}
+	previous := Snapshot{Hosts: addresses, Containers: []Container{{Addresses: addresses,
+		Endpoints: []Endpoint{{Key: v4Key, IP: v4}, {Key: v6Key, IP: v6}}}}}
+	if err := atomicJSON(snapshotPath, previous, 0644); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := loadSnapshot()
+	if len(snapshot.Hosts) != 1 || snapshot.Hosts[0].IP != v4 || len(snapshot.Containers[0].Addresses) != 1 ||
+		len(snapshot.Containers[0].Endpoints) != 1 || snapshot.Containers[0].Endpoints[0].IP != v4 {
+		t.Fatalf("unexpected IPv4 snapshot: %+v", snapshot)
+	}
+	settings := emptySettings()
+	settings.GlobalIPs = map[string]bool{v4: true, v6: true}
+	settings.Containers["name:web"] = Pref{
+		IPs: map[string]bool{v4: true, v6: true}, Endpoints: map[string]bool{v4Key: true, v6Key: true},
+		Schemes: map[string]string{v4Key: "https", v6Key: "https"}, Paths: map[string]string{v4Key: "/app", v6Key: "/app"},
+		Default: v6Key, DefaultAddress: v6, CustomAddresses: []string{v6, "example.com"},
+	}
+	statePath := filepath.Join(dir, "state.json")
+	if err := atomicJSON(statePath, Store{Username: "admin", Salt: "salt", Hash: "hash", Settings: settings}, 0600); err != nil {
+		t.Fatal(err)
+	}
+	server, err := newServer(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := server.store.Settings
+	p := got.Containers["name:web"]
+	if len(got.GlobalIPs) != 1 || !got.GlobalIPs[v4] || len(p.IPs) != 1 || !p.IPs[v4] ||
+		len(p.Endpoints) != 1 || !p.Endpoints[v4Key] || len(p.Schemes) != 1 || p.Schemes[v4Key] != "https" ||
+		len(p.Paths) != 1 || p.Paths[v4Key] != "/app" || p.Default != "" || p.DefaultAddress != "" || !slices.Equal(p.CustomAddresses, []string{"example.com"}) {
+		t.Fatalf("unexpected migrated preferences: %+v", got)
+	}
+}
+
+func TestDashboardServiceOrder(t *testing.T) {
+	settings := emptySettings()
+	settings.ServiceOrder = []string{"name:missing", "name:Charlie", "name:Alpha"}
+	settings.Containers["name:Bravo"] = Pref{Hidden: true}
+	snap := Snapshot{Containers: []Container{
+		{Identity: "name:Alpha", Name: "Alpha"}, {Identity: "name:Bravo", Name: "Bravo"},
+		{Identity: "name:Charlie", Name: "Charlie"}, {Identity: "name:Delta", Name: "Delta"},
+	}}
+	var names []string
+	for _, service := range dashboard(snap, settings, netip.Addr{}) {
+		names = append(names, service.Name)
+	}
+	if !slices.Equal(names, []string{"Charlie", "Alpha", "Delta"}) || snap.Containers[0].Name != "Alpha" {
+		t.Fatalf("unexpected visible service order: %v", names)
+	}
+	settings.ServiceOrder = []string{"name:Alpha", "name:Alpha"}
+	if validate(settings) {
+		t.Fatal("accepted a duplicate service order entry")
 	}
 }
 
@@ -203,6 +271,7 @@ func TestAPI(t *testing.T) {
 	}
 	settings := emptySettings()
 	settings.Public = true
+	settings.ServiceOrder = []string{"name:later", snap.Containers[0].Identity}
 	settings.GlobalIPs["192.168.1.2"] = true
 	b, _ := json.Marshal(settings)
 	if w = req("PUT", "/api/settings", string(b), true); w.Code != 200 {
@@ -218,7 +287,7 @@ func TestAPI(t *testing.T) {
 		t.Fatal(w.Code)
 	}
 	other, e := newServer(path)
-	if e != nil || !other.store.Settings.Public || !other.store.Settings.GlobalIPs["192.168.1.2"] {
+	if e != nil || !other.store.Settings.Public || !other.store.Settings.GlobalIPs["192.168.1.2"] || !slices.Equal(other.store.Settings.ServiceOrder, settings.ServiceOrder) {
 		t.Fatal("persistence failure", e)
 	}
 	data, _ := os.ReadFile(path)

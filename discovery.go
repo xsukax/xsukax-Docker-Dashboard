@@ -8,7 +8,9 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -78,8 +80,7 @@ type inspect struct {
 	NetworkSettings struct {
 		Ports    map[string][]binding
 		Networks map[string]struct {
-			IPAddress         string
-			GlobalIPv6Address string
+			IPAddress string
 		}
 	}
 }
@@ -99,15 +100,12 @@ func hostAddresses() ([]Address, error) {
 			continue
 		}
 		for _, a := range as {
-			ip, _, e := net.ParseCIDR(a.String())
-			if e != nil || ip.IsUnspecified() {
+			prefix, e := netip.ParsePrefix(a.String())
+			ip := prefix.Addr()
+			if e != nil || !ip.Is4() || ip.IsUnspecified() {
 				continue
 			}
-			s := ip.String()
-			if ip.To4() == nil && ip.IsLinkLocalUnicast() {
-				s += "%" + i.Name
-			}
-			out = append(out, Address{s, i.Name})
+			out = append(out, Address{ip.String(), i.Name})
 		}
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -135,9 +133,12 @@ func dockerGet(c *http.Client, path string, out any) error {
 	return json.NewDecoder(io.LimitReader(r.Body, 32<<20)).Decode(out)
 }
 func validPort(s string) bool { n, e := strconv.Atoi(s); return e == nil && n > 0 && n <= 65535 }
-func baseIP(s string) net.IP  { return net.ParseIP(strings.Split(s, "%")[0]) }
-func guessScheme(target, proto, ip string) string {
-	if proto != "tcp" || strings.Contains(ip, "%") {
+func validIPv4(address string) bool {
+	ip, err := netip.ParseAddr(address)
+	return err == nil && ip.Is4() && !ip.IsUnspecified()
+}
+func guessScheme(target, proto string) string {
+	if proto != "tcp" {
 		return "none"
 	}
 	// Publishing changes the port number without changing the service protocol.
@@ -164,7 +165,7 @@ func makeContainer(x inspect, hosts []Address, drivers map[string]string) Contai
 	}
 	seen := map[string]bool{}
 	add := func(ip, port, target, proto, kind, nw string) {
-		if baseIP(ip) == nil || !validPort(port) {
+		if !validIPv4(ip) || !validPort(port) {
 			return
 		}
 		key := kind + "|" + ip + "|" + port + "|" + target + "|" + proto + "|" + nw
@@ -172,7 +173,7 @@ func makeContainer(x inspect, hosts []Address, drivers map[string]string) Contai
 			return
 		}
 		seen[key] = true
-		c.Endpoints = append(c.Endpoints, Endpoint{key, ip, port, target, proto, kind, nw, guessScheme(target, proto, ip)})
+		c.Endpoints = append(c.Endpoints, Endpoint{key, ip, port, target, proto, kind, nw, guessScheme(target, proto)})
 	}
 	all := map[string]bool{}
 	for p := range x.Config.ExposedPorts {
@@ -186,21 +187,18 @@ func makeContainer(x inspect, hosts []Address, drivers map[string]string) Contai
 	}
 	sort.Strings(c.Ports)
 	for n, a := range x.NetworkSettings.Networks {
-		for _, ip := range []string{a.IPAddress, a.GlobalIPv6Address} {
-			if baseIP(ip) == nil {
-				continue
-			}
-			c.Addresses = append(c.Addresses, Address{ip, n})
-			for _, p := range c.Ports {
-				target, proto, ok := strings.Cut(p, "/")
-				if !ok {
-					continue
-				}
-				kind := "internal"
-				if drivers[n] == "macvlan" || drivers[n] == "ipvlan" {
-					kind = "direct"
-				}
-				add(ip, target, target, proto, kind, n)
+		if !validIPv4(a.IPAddress) {
+			continue
+		}
+		c.Addresses = append(c.Addresses, Address{a.IPAddress, n})
+		kind := "internal"
+		if drivers[n] == "macvlan" || drivers[n] == "ipvlan" {
+			kind = "direct"
+		}
+		for _, p := range c.Ports {
+			target, proto, ok := strings.Cut(p, "/")
+			if ok {
+				add(a.IPAddress, target, target, proto, kind, n)
 			}
 		}
 	}
@@ -227,18 +225,8 @@ func makeContainer(x inspect, hosts []Address, drivers map[string]string) Contai
 				continue
 			}
 			ip := b.HostIP
-			if ip == "" || ip == "0.0.0.0" || ip == "::" {
+			if ip == "" || ip == "0.0.0.0" {
 				for _, h := range hosts {
-					v := baseIP(h.IP)
-					if v == nil {
-						continue
-					}
-					if ip == "::" && v.To4() != nil {
-						continue
-					}
-					if ip != "::" && v.To4() == nil {
-						continue
-					}
 					add(h.IP, b.HostPort, target, proto, "published", h.Interface)
 				}
 			} else {
@@ -252,7 +240,7 @@ func makeContainer(x inspect, hosts []Address, drivers map[string]string) Contai
 	sort.Slice(c.Endpoints, func(i, j int) bool {
 		a, b := c.Endpoints[i], c.Endpoints[j]
 		rank := func(e Endpoint) int {
-			ip := baseIP(e.IP)
+			ip, _ := netip.ParseAddr(e.IP)
 			if ip.IsLoopback() || ip.IsLinkLocalUnicast() {
 				return 4
 			}
@@ -335,6 +323,14 @@ func loadSnapshot() Snapshot {
 	b, e := os.ReadFile(env("SNAPSHOT_PATH", "/snapshot/discovery.json"))
 	if e != nil || json.Unmarshal(b, &s) != nil {
 		return Snapshot{Hosts: []Address{}, Containers: []Container{}, Warnings: []string{"Waiting for a valid discovery snapshot"}}
+	}
+	// A collector from an earlier version may have left an IPv6 snapshot behind.
+	ignoreAddress := func(a Address) bool { return !validIPv4(a.IP) }
+	s.Hosts = slices.DeleteFunc(s.Hosts, ignoreAddress)
+	for i := range s.Containers {
+		c := &s.Containers[i]
+		c.Addresses = slices.DeleteFunc(c.Addresses, ignoreAddress)
+		c.Endpoints = slices.DeleteFunc(c.Endpoints, func(e Endpoint) bool { return !validIPv4(e.IP) })
 	}
 	return s
 }

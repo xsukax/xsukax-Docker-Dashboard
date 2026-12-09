@@ -13,6 +13,7 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"maps"
 	"mime"
 	"net"
 	"net/http"
@@ -21,6 +22,8 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -107,16 +110,18 @@ type Pref struct {
 	Schemes         map[string]string `json:"schemes"`
 	Paths           map[string]string `json:"paths"`
 	Default         string            `json:"default"`
+	DefaultAddress  string            `json:"defaultAddress,omitempty"`
 	Category        string            `json:"category"`
 	Icon            string            `json:"icon"`
 	CustomAddresses []string          `json:"customAddresses,omitempty"`
 }
 type Settings struct {
-	GlobalIPs  map[string]bool `json:"globalIps"`
-	Containers map[string]Pref `json:"containers"`
-	Public     bool            `json:"public"`
-	Title      string          `json:"title"`
-	Theme      string          `json:"theme"`
+	GlobalIPs    map[string]bool `json:"globalIps"`
+	Containers   map[string]Pref `json:"containers"`
+	Public       bool            `json:"public"`
+	Title        string          `json:"title"`
+	Theme        string          `json:"theme"`
+	ServiceOrder []string        `json:"serviceOrder,omitempty"`
 }
 type Store struct {
 	Username string   `json:"username"`
@@ -151,6 +156,7 @@ func newServer(path string) (*Server, error) {
 		if s.store.Username == "" || s.store.Salt == "" || s.store.Hash == "" {
 			return nil, errors.New("invalid persisted credentials")
 		}
+		removeIPv6Settings(&s.store.Settings)
 	} else if os.IsNotExist(e) {
 		s.store.Settings = emptySettings()
 	} else {
@@ -327,7 +333,7 @@ var hostnameLabel = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-
 
 func validCustomAddress(address string) bool {
 	if ip, err := netip.ParseAddr(address); err == nil {
-		return ip.Zone() == "" && !ip.IsUnspecified()
+		return ip.Is4() && !ip.IsUnspecified()
 	}
 	if len(address) > 253 {
 		return false
@@ -338,6 +344,35 @@ func validCustomAddress(address string) bool {
 		}
 	}
 	return true
+}
+
+func isIPv6Address(address string) bool {
+	ip, err := netip.ParseAddr(address)
+	return err == nil && ip.Is6()
+}
+
+func isIPv6Endpoint(key string) bool {
+	_, rest, _ := strings.Cut(key, "|")
+	address, _, ok := strings.Cut(rest, "|")
+	return ok && isIPv6Address(address)
+}
+
+func removeIPv6Settings(settings *Settings) {
+	maps.DeleteFunc(settings.GlobalIPs, func(address string, _ bool) bool { return isIPv6Address(address) })
+	for id, p := range settings.Containers {
+		p.CustomAddresses = slices.DeleteFunc(p.CustomAddresses, isIPv6Address)
+		maps.DeleteFunc(p.IPs, func(address string, _ bool) bool { return isIPv6Address(address) })
+		maps.DeleteFunc(p.Endpoints, func(key string, _ bool) bool { return isIPv6Endpoint(key) })
+		maps.DeleteFunc(p.Schemes, func(key string, _ string) bool { return isIPv6Endpoint(key) })
+		maps.DeleteFunc(p.Paths, func(key string, _ string) bool { return isIPv6Endpoint(key) })
+		if isIPv6Endpoint(p.Default) {
+			p.Default = ""
+		}
+		if isIPv6Address(p.DefaultAddress) {
+			p.DefaultAddress = ""
+		}
+		settings.Containers[id] = p
+	}
 }
 
 func serviceEndpoints(c Container, customAddresses []string) []Endpoint {
@@ -373,7 +408,7 @@ func serviceEndpoints(c Container, customAddresses []string) []Endpoint {
 			seen[socket] = true
 			key := strings.Join([]string{"custom", address, e.Port, e.Target, e.Protocol, ""}, "|")
 			out = append(out, Endpoint{Key: key, IP: address, Port: e.Port, Target: e.Target, Protocol: e.Protocol,
-				Kind: "custom", Scheme: guessScheme(e.Target, e.Protocol, address)})
+				Kind: "custom", Scheme: guessScheme(e.Target, e.Protocol)})
 		}
 	}
 	return out
@@ -385,7 +420,7 @@ func visible(c Container, p Pref, global map[string]bool) []Endpoint {
 		if global[e.IP] || p.IPs[e.IP] || p.Ports[e.Port+"/"+e.Protocol] || p.Ports[e.Target+"/"+e.Protocol] || p.Endpoints[e.Key] {
 			continue
 		}
-		if v := p.Schemes[e.Key]; v != "" && e.Protocol == "tcp" && !strings.Contains(e.IP, "%") {
+		if v := p.Schemes[e.Key]; v != "" && e.Protocol == "tcp" {
 			e.Scheme = v
 		}
 		out = append(out, e)
@@ -400,9 +435,20 @@ func requestIP(host string) netip.Addr {
 	return ip.Unmap()
 }
 
-func defaultEndpoint(endpoints []Endpoint, preferred string, host netip.Addr) string {
+func defaultEndpoint(endpoints []Endpoint, preferred, preferredAddress string, host netip.Addr) string {
 	if len(endpoints) == 0 {
 		return ""
+	}
+	if preferredAddress != "" {
+		var matches []Endpoint
+		for _, e := range endpoints {
+			if e.IP == preferredAddress {
+				matches = append(matches, e)
+			}
+		}
+		if len(matches) > 0 {
+			endpoints = matches
+		}
 	}
 	var firstWeb, onDashboardHost string
 	for _, e := range endpoints {
@@ -430,9 +476,25 @@ func defaultEndpoint(endpoints []Endpoint, preferred string, host netip.Addr) st
 	return endpoints[0].Key
 }
 
+func orderedContainers(containers []Container, order []string) []Container {
+	if len(order) == 0 {
+		return containers
+	}
+	rank := make(map[string]int, len(order))
+	for i, id := range order {
+		rank[id] = i + 1
+	}
+	out := slices.Clone(containers)
+	sort.SliceStable(out, func(i, j int) bool {
+		a, b := rank[out[i].Identity], rank[out[j].Identity]
+		return a > 0 && (b == 0 || a < b)
+	})
+	return out
+}
+
 func dashboard(snap Snapshot, settings Settings, host netip.Addr) []Display {
 	out := []Display{}
-	for _, c := range snap.Containers {
+	for _, c := range orderedContainers(snap.Containers, settings.ServiceOrder) {
 		p := settings.Containers[c.Identity]
 		if p.Hidden {
 			continue
@@ -442,7 +504,7 @@ func dashboard(snap Snapshot, settings Settings, host netip.Addr) []Display {
 			name = c.Name
 		}
 		es := visible(c, p, settings.GlobalIPs)
-		d := Display{Name: name, State: c.State, Health: c.Health, Category: p.Category, Icon: p.Icon, Endpoints: es, Default: defaultEndpoint(es, p.Default, host), Paths: map[string]string{}}
+		d := Display{Name: name, State: c.State, Health: c.Health, Category: p.Category, Icon: p.Icon, Endpoints: es, Default: defaultEndpoint(es, p.Default, p.DefaultAddress, host), Paths: map[string]string{}}
 		for _, e := range es {
 			if path := p.Paths[e.Key]; path != "" {
 				d.Paths[e.Key] = path
@@ -453,11 +515,21 @@ func dashboard(snap Snapshot, settings Settings, host netip.Addr) []Display {
 	return out
 }
 func validate(v Settings) bool {
-	if utf8.RuneCountInString(v.Title) > 100 || (v.Theme != "auto" && v.Theme != "light" && v.Theme != "dark") || len(v.Containers) > 20000 {
+	if utf8.RuneCountInString(v.Title) > 100 || (v.Theme != "auto" && v.Theme != "light" && v.Theme != "dark") || len(v.Containers) > 20000 || len(v.ServiceOrder) > 20000 {
 		return false
+	}
+	seen := make(map[string]bool, len(v.ServiceOrder))
+	for _, id := range v.ServiceOrder {
+		if id == "" || seen[id] {
+			return false
+		}
+		seen[id] = true
 	}
 	for _, p := range v.Containers {
 		if utf8.RuneCountInString(p.Name) > 160 || utf8.RuneCountInString(p.Category) > 100 || utf8.RuneCountInString(p.Icon) > 16 {
+			return false
+		}
+		if p.DefaultAddress != "" && !validCustomAddress(p.DefaultAddress) {
 			return false
 		}
 		for _, address := range p.CustomAddresses {
@@ -522,6 +594,7 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) {
 	case path == "/api/admin" && r.Method == "GET":
 		s.mu.Unlock()
 		snapshot := loadSnapshot()
+		snapshot.Containers = orderedContainers(snapshot.Containers, settings.ServiceOrder)
 		for i, c := range snapshot.Containers {
 			snapshot.Containers[i].Endpoints = serviceEndpoints(c, settings.Containers[c.Identity].CustomAddresses)
 		}
@@ -536,6 +609,7 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) {
 			fail(w, 400, "Invalid settings")
 			return
 		}
+		removeIPv6Settings(&v)
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		if _, active := s.session(r); !active {
