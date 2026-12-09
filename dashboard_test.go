@@ -115,6 +115,48 @@ func TestPublishedWebEndpoint(t *testing.T) {
 		t.Fatalf("default = %q, want only visible endpoint %q", got, bridge.Key)
 	}
 }
+
+func TestCustomEndpoints(t *testing.T) {
+	container := Container{
+		Ports: []string{"443/tcp", "53/udp", "80/tcp"},
+		Endpoints: []Endpoint{
+			{IP: "192.0.2.10", Port: "8080", Target: "80", Protocol: "tcp", Kind: "published"},
+			{IP: "192.0.2.11", Port: "8080", Target: "80", Protocol: "tcp", Kind: "published"},
+			{IP: "192.0.2.10", Port: "5353", Target: "53", Protocol: "udp", Kind: "published"},
+		},
+	}
+	addresses := []string{"app.example.com", "2001:db8::10", "192.0.2.10"}
+	endpoints := serviceEndpoints(container, addresses)
+	if len(endpoints) != 7 {
+		t.Fatalf("expected four custom endpoints in addition to the three published endpoints, got %+v", endpoints)
+	}
+	for _, e := range endpoints[3:] {
+		if e.Kind != "custom" || (e.Port != "8080" && e.Port != "5353") {
+			t.Fatalf("unexpected custom endpoint: %+v", e)
+		}
+	}
+	pref := Pref{CustomAddresses: addresses, Ports: map[string]bool{"80/tcp": true}}
+	for _, e := range visible(container, pref, map[string]bool{"app.example.com": true}) {
+		if e.IP == "app.example.com" || e.Port == "8080" {
+			t.Fatalf("custom endpoint bypassed a visibility rule: %+v", e)
+		}
+	}
+	declared := serviceEndpoints(Container{Ports: []string{"443/tcp"}}, []string{"fallback.example.com"})
+	if len(declared) != 1 || declared[0].Port != "443" || declared[0].Scheme != "https" {
+		t.Fatalf("expected an HTTPS endpoint on the declared port, got %+v", declared)
+	}
+}
+
+func TestInvalidCustomAddresses(t *testing.T) {
+	settings := emptySettings()
+	for _, address := range []string{"", "https://app.example.com", "app.example.com:443", "app.example.com/path", "admin@app.example.com", "fe80::1%eth0", "0.0.0.0"} {
+		settings.Containers["app"] = Pref{CustomAddresses: []string{address}}
+		if validate(settings) {
+			t.Errorf("accepted invalid custom address %q", address)
+		}
+	}
+}
+
 func TestAPI(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("SNAPSHOT_PATH", filepath.Join(dir, "snapshot.json"))

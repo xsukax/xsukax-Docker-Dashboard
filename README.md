@@ -93,6 +93,8 @@ For HTTPS, use a reverse proxy that preserves the original `Host` header and ena
 - Docker Engine metadata supplies published ports, declared container ports, and container network addresses. Wildcard bindings expand to matching host addresses. A service link is a candidate inferred from this data. Reachability depends on the browser's network, routing, and firewall.
 - The collector recognizes published and internal endpoints, direct macvlan or ipvlan addresses, and host-network port hints. Port hints rely on the image's declared ports. Shared network namespaces can limit Docker's visibility into an individual container.
 - Automatic selection favors a visible web endpoint matching the IP used to open the dashboard. An explicit preference takes priority while visible. Visibility rules affect the dashboard display independently of access to the underlying service.
+- Use **Select all** or **Deselect all** in a container's **IP visibility** and **Port visibility** sections to update the whole list. Globally hidden IP addresses stay disabled. Select **Save changes** to apply the selections.
+- In **IP visibility**, add a custom IPv4 address, IPv6 address, or domain for a container. Custom addresses follow the same visibility rules and use the container's published ports, or its declared ports when it has no published ports.
 - Preferences normally follow a Compose project, service, and replica. For other containers they follow the Docker container name. Global IP rules take priority over per-container rules.
 
 ## Persistence and troubleshooting

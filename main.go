@@ -20,6 +20,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -98,16 +99,17 @@ func derive(password, salt string) string {
 func equal(a, b string) bool { return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1 }
 
 type Pref struct {
-	Name      string            `json:"name"`
-	Hidden    bool              `json:"hidden"`
-	IPs       map[string]bool   `json:"ips"`
-	Ports     map[string]bool   `json:"ports"`
-	Endpoints map[string]bool   `json:"endpoints"`
-	Schemes   map[string]string `json:"schemes"`
-	Paths     map[string]string `json:"paths"`
-	Default   string            `json:"default"`
-	Category  string            `json:"category"`
-	Icon      string            `json:"icon"`
+	Name            string            `json:"name"`
+	Hidden          bool              `json:"hidden"`
+	IPs             map[string]bool   `json:"ips"`
+	Ports           map[string]bool   `json:"ports"`
+	Endpoints       map[string]bool   `json:"endpoints"`
+	Schemes         map[string]string `json:"schemes"`
+	Paths           map[string]string `json:"paths"`
+	Default         string            `json:"default"`
+	Category        string            `json:"category"`
+	Icon            string            `json:"icon"`
+	CustomAddresses []string          `json:"customAddresses,omitempty"`
 }
 type Settings struct {
 	GlobalIPs  map[string]bool `json:"globalIps"`
@@ -321,9 +323,65 @@ type Display struct {
 	Paths     map[string]string `json:"paths"`
 }
 
+var hostnameLabel = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$`)
+
+func validCustomAddress(address string) bool {
+	if ip, err := netip.ParseAddr(address); err == nil {
+		return ip.Zone() == "" && !ip.IsUnspecified()
+	}
+	if len(address) > 253 {
+		return false
+	}
+	for _, label := range strings.Split(address, ".") {
+		if !hostnameLabel.MatchString(label) {
+			return false
+		}
+	}
+	return true
+}
+
+func serviceEndpoints(c Container, customAddresses []string) []Endpoint {
+	if len(customAddresses) == 0 {
+		return c.Endpoints
+	}
+	var ports []Endpoint
+	seen := make(map[string]bool)
+	for _, e := range c.Endpoints {
+		seen[e.IP+"|"+e.Port+"/"+e.Protocol] = true
+		if e.Kind == "published" {
+			ports = append(ports, e)
+		}
+	}
+	if len(ports) == 0 {
+		for _, p := range c.Ports {
+			port, protocol, ok := strings.Cut(p, "/")
+			if ok && validPort(port) {
+				ports = append(ports, Endpoint{Port: port, Target: port, Protocol: protocol})
+			}
+		}
+	}
+	out := append([]Endpoint(nil), c.Endpoints...)
+	for _, address := range customAddresses {
+		if !validCustomAddress(address) {
+			continue
+		}
+		for _, e := range ports {
+			socket := address + "|" + e.Port + "/" + e.Protocol
+			if seen[socket] {
+				continue
+			}
+			seen[socket] = true
+			key := strings.Join([]string{"custom", address, e.Port, e.Target, e.Protocol, ""}, "|")
+			out = append(out, Endpoint{Key: key, IP: address, Port: e.Port, Target: e.Target, Protocol: e.Protocol,
+				Kind: "custom", Scheme: guessScheme(e.Target, e.Protocol, address)})
+		}
+	}
+	return out
+}
+
 func visible(c Container, p Pref, global map[string]bool) []Endpoint {
 	out := []Endpoint{}
-	for _, e := range c.Endpoints {
+	for _, e := range serviceEndpoints(c, p.CustomAddresses) {
 		if global[e.IP] || p.IPs[e.IP] || p.Ports[e.Port+"/"+e.Protocol] || p.Ports[e.Target+"/"+e.Protocol] || p.Endpoints[e.Key] {
 			continue
 		}
@@ -402,6 +460,11 @@ func validate(v Settings) bool {
 		if utf8.RuneCountInString(p.Name) > 160 || utf8.RuneCountInString(p.Category) > 100 || utf8.RuneCountInString(p.Icon) > 16 {
 			return false
 		}
+		for _, address := range p.CustomAddresses {
+			if !validCustomAddress(address) {
+				return false
+			}
+		}
 		for _, scheme := range p.Schemes {
 			if scheme != "http" && scheme != "https" && scheme != "none" && scheme != "" {
 				return false
@@ -458,7 +521,11 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case path == "/api/admin" && r.Method == "GET":
 		s.mu.Unlock()
-		jsonOut(w, 200, map[string]any{"snapshot": loadSnapshot(), "settings": settings})
+		snapshot := loadSnapshot()
+		for i, c := range snapshot.Containers {
+			snapshot.Containers[i].Endpoints = serviceEndpoints(c, settings.Containers[c.Identity].CustomAddresses)
+		}
+		jsonOut(w, 200, map[string]any{"snapshot": snapshot, "settings": settings})
 	case path == "/api/settings" && r.Method == "PUT":
 		s.mu.Unlock()
 		var v Settings
